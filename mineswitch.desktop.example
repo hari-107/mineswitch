@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=MineSwitch
+Comment=Minecraft profile and process manager
+Exec=/absolute/path/to/python3 /absolute/path/to/mineswitch/main.py
+Terminal=false
+Categories=Game;Utility;

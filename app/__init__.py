@@ -1,0 +1,1 @@
+"""MineSwitch desktop application."""

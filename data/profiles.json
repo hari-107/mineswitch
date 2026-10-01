@@ -1,0 +1,16 @@
+[
+  {
+    "id": "single-player", "name": "Single Player", "minecraft_version": "26.3",
+    "profile_type": "singleplayer", "minecraft_directory": "", "launcher_path": "",
+    "java_path": "", "ram": "4096M", "java_arguments": [], "launcher_arguments": [],
+    "description": "Configure a launch command or TLauncher path before launching.",
+    "launch_mode": "direct", "direct_command": [], "created_at": "", "updated_at": ""
+  },
+  {
+    "id": "multiplayer", "name": "Multiplayer", "minecraft_version": "26.2",
+    "profile_type": "multiplayer", "minecraft_directory": "", "launcher_path": "",
+    "java_path": "", "ram": "4096M", "java_arguments": [], "launcher_arguments": [],
+    "description": "Configure a launch command or TLauncher path before launching.",
+    "launch_mode": "direct", "direct_command": [], "created_at": "", "updated_at": ""
+  }
+]
