@@ -7,6 +7,8 @@ import time
 
 import psutil
 
+from app.core.discovery import version_matches
+
 log = logging.getLogger("mineswitch.processes")
 MAIN_CLASSES = ("net.minecraft.client.main.Main", "net.minecraft.launchwrapper.Launch",
                 "cpw.mods.modlauncher.Launcher", "org.quiltmc.loader.impl.launch.knot.KnotClient",
@@ -93,7 +95,7 @@ class ProcessManager:
             cmd = psutil.Process(pid).cmdline()
             version = self._version(cmd)
             return (self._minecraft_signature(cmd) and self._directory_match(cmd, directory)
-                    and (version is None or version == self._owned_versions.get(pid)))
+                    and (version is None or version_matches(version, self._owned_versions.get(pid, ""))))
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return False
 
@@ -112,7 +114,7 @@ class ProcessManager:
                     version = self._version(cmd)
                     if (self._minecraft_signature(cmd)
                             and self._directory_match(cmd, profile.minecraft_directory)
-                            and (version is None or version == profile.minecraft_version)):
+                            and version is not None and version_matches(version, profile.minecraft_version)):
                         self._owned[child.pid] = (child.create_time(), profile_id)
                         self._owned_directories[child.pid] = profile.minecraft_directory
                         self._owned_versions[child.pid] = profile.minecraft_version
@@ -128,23 +130,32 @@ class ProcessManager:
                 pid = proc.pid
                 cmd = proc.info["cmdline"] or []
                 actual_version = self._version(cmd)
+                if not self._minecraft_signature(cmd):
+                    continue
                 record = self._owned.get(pid)
                 owned_profile = by_id.get(record[1]) if record else None
                 managed = bool(record and owned_profile and abs(proc.info["create_time"] - record[0]) < 0.01
-                               and self._minecraft_signature(cmd)
                                and self._directory_match(cmd, self._owned_directories.get(pid, ""))
-                               and (actual_version is None or actual_version == owned_profile.minecraft_version))
-                profile = by_id.get(record[1]) if managed else next(
-                    (p for p in profiles if self._minecraft_signature(cmd)
-                     and self._directory_match(cmd, p.minecraft_directory)), None)
-                if profile is None:
+                               and (actual_version is None or
+                                    version_matches(actual_version, owned_profile.minecraft_version)))
+                directory_matches = [p for p in profiles if self._directory_match(cmd, p.minecraft_directory)]
+                if not directory_matches:
                     continue
-                if not managed and not self._minecraft_signature(cmd):
-                    continue
+                if managed:
+                    profile = owned_profile
+                elif actual_version:
+                    exact = [p for p in directory_matches
+                             if p.minecraft_version.casefold() == actual_version.casefold()]
+                    compatible = exact or [p for p in directory_matches
+                                           if version_matches(actual_version, p.minecraft_version)]
+                    profile = compatible[0] if len(compatible) == 1 else None
+                else:
+                    profile = directory_matches[0] if len(directory_matches) == 1 else None
                 status = "Suspended" if proc.info["status"] == psutil.STATUS_STOPPED else "Running"
                 ram = proc.info["memory_info"].rss if proc.info["memory_info"] else 0
-                found.append(ProcessInfo(pid, profile.id, profile.name,
-                                         actual_version or profile.minecraft_version, status,
+                found.append(ProcessInfo(pid, profile.id if profile else "",
+                                         profile.name if profile else "Unmatched Minecraft",
+                                         actual_version or (profile.minecraft_version if profile else "Unknown"), status,
                                          proc.cpu_percent(interval=None), ram, proc.info["create_time"], managed))
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, TypeError, ValueError):
                 continue
@@ -189,8 +200,70 @@ class ProcessManager:
 
     def suspend_process(self, pid: int) -> None:
         self._require_owned(pid).suspend()
+        try:
+            self._trim_suspended_memory(pid)
+        except OSError:
+            log.exception("Could not trim sleeping process %s", pid)
         log.info("Process suspension: PID %s", pid)
+
+    @staticmethod
+    def _trim_suspended_memory(pid: int) -> None:
+        """Ask Windows to page out a sleeping game without changing its heap limit."""
+        import os
+        if os.name != "nt":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(0x0100 | 0x0400, False, pid)
+        if not handle:
+            log.warning("Could not trim sleeping process %s", pid)
+            return
+        try:
+            empty_working_set = ctypes.windll.psapi.EmptyWorkingSet
+            empty_working_set.argtypes = [wintypes.HANDLE]
+            empty_working_set.restype = wintypes.BOOL
+            if not empty_working_set(handle):
+                log.warning("Could not trim sleeping process %s", pid)
+        finally:
+            kernel32.CloseHandle(handle)
 
     def resume_process(self, pid: int) -> None:
         self._require_owned(pid).resume()
         log.info("Process resume: PID %s", pid)
+
+    def switch_to_profile(self, profile, profiles: list, launch) -> tuple[int, str, tuple[int, ...]]:
+        """Sleep other owned games, then resume or start the selected version."""
+        processes = self.detect_minecraft_processes(profiles)
+        selected = [item for item in processes if item.profile_id == profile.id]
+        if any(not item.managed for item in selected):
+            raise PermissionError("This version is already running outside MineSwitch; close it before switching")
+        others = [item for item in processes if item.managed and item.profile_id != profile.id
+                  and item.status != "Suspended"]
+        sleeping = []
+        try:
+            for item in others:
+                self.suspend_process(item.pid)
+                sleeping.append(item.pid)
+            if selected:
+                current = selected[0]
+                if current.status == "Suspended":
+                    self.resume_process(current.pid)
+                    return current.pid, "resumed", tuple(sleeping)
+                return current.pid, "active", tuple(sleeping)
+            process = launch()
+            self.register(process.pid, profile.id, profile.minecraft_directory,
+                          profile.minecraft_version)
+            return process.pid, "started", tuple(sleeping)
+        except Exception:
+            for pid in reversed(sleeping):
+                try:
+                    self.resume_process(pid)
+                except Exception:
+                    log.exception("Could not resume PID %s after switch failure", pid)
+            raise

@@ -31,6 +31,7 @@ class Profile:
     updated_at: str = field(default_factory=timestamp)
     launch_mode: str = "direct"
     direct_command: list[str] = field(default_factory=list)
+    offline_username: str = ""
 
     def validate(self) -> None:
         if not self.id or not isinstance(self.id, str):
@@ -41,8 +42,11 @@ class Profile:
             raise ValueError("Minecraft version is required")
         if not isinstance(self.profile_type, str) or self.profile_type not in {"singleplayer", "multiplayer", "other"}:
             raise ValueError("Invalid profile type")
-        if not isinstance(self.launch_mode, str) or self.launch_mode not in {"direct", "tlauncher"}:
+        if not isinstance(self.launch_mode, str) or self.launch_mode not in {"direct", "tlauncher", "installed"}:
             raise ValueError("Invalid launch mode")
+        if not isinstance(self.offline_username, str) or (self.offline_username and
+                not re.fullmatch(r"[A-Za-z0-9_]{3,16}", self.offline_username)):
+            raise ValueError("Offline username must be 3–16 letters, digits, or underscores")
         if not isinstance(self.ram, str) or not re.fullmatch(r"[1-9][0-9]*[MG]", self.ram):
             raise ValueError("RAM must look like 4096M or 4G")
         for field_name in ("java_arguments", "launcher_arguments", "direct_command"):

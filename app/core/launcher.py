@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 import subprocess
 
+import psutil
+
 from app.core.process_manager import ProcessManager
 from app.models.profile import Profile
 
@@ -13,6 +15,151 @@ log = logging.getLogger("mineswitch.launcher")
 
 class LaunchError(ValueError):
     pass
+
+
+class WindowsShellProcess:
+    """The process handle returned by ShellExecuteEx, with Popen's used interface."""
+
+    def __init__(self, pid: int, handle):
+        self.pid = pid
+        self._handle = handle
+        self._exit_code = None
+
+    def poll(self) -> int | None:
+        if self._handle is None:
+            return self._exit_code
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        result = kernel32.WaitForSingleObject(self._handle, 0)
+        if result == 0x102:  # WAIT_TIMEOUT
+            return None
+        if result != 0:  # WAIT_OBJECT_0
+            raise ctypes.WinError()
+        code = wintypes.DWORD()
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        if not kernel32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            raise ctypes.WinError()
+        self._exit_code = code.value
+        self.close()
+        return self._exit_code
+
+    def close(self) -> None:
+        if self._handle is not None:
+            import ctypes
+            ctypes.windll.kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        self.close()
+
+
+def launch_windows_executable(command: list[str], cwd: str) -> WindowsShellProcess:
+    """Open an EXE as Explorer does, while retaining its process handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ShellExecuteInfo(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG),
+                    ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                    ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                    ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                    ("dwHotKey", wintypes.DWORD), ("hIcon", wintypes.HANDLE),
+                    ("hProcess", wintypes.HANDLE)]
+
+    info = ShellExecuteInfo()
+    info.cbSize = ctypes.sizeof(info)
+    info.fMask = 0x40  # SEE_MASK_NOCLOSEPROCESS
+    info.lpVerb = "open"
+    info.lpFile = command[0]
+    info.lpParameters = subprocess.list2cmdline(command[1:])
+    info.lpDirectory = cwd
+    info.nShow = 1  # SW_SHOWNORMAL
+    shell_execute = ctypes.windll.shell32.ShellExecuteExW
+    shell_execute.argtypes = [ctypes.POINTER(ShellExecuteInfo)]
+    shell_execute.restype = wintypes.BOOL
+    ole32 = ctypes.windll.ole32
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    initialized = ole32.CoInitializeEx(None, 0x2 | 0x4)  # STA, disable OLE1 DDE
+    if initialized < 0 and initialized != -2147417850:  # RPC_E_CHANGED_MODE
+        raise LaunchError(f"Could not initialize Windows desktop launch: 0x{initialized & 0xffffffff:08x}")
+    try:
+        opened = shell_execute(ctypes.byref(info))
+        error = ctypes.WinError() if not opened else None
+    finally:
+        if initialized in (0, 1):
+            ole32.CoUninitialize()
+    if not opened:
+        raise LaunchError(f"Could not open TLauncher: {error}")
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GetProcessId.argtypes = [wintypes.HANDLE]
+    kernel32.GetProcessId.restype = wintypes.DWORD
+    pid = kernel32.GetProcessId(info.hProcess)
+    if not pid:
+        kernel32.CloseHandle(info.hProcess)
+        raise LaunchError("TLauncher opened, but its process ID could not be read")
+    return WindowsShellProcess(pid, info.hProcess)
+
+
+def launcher_window_visible(pid: int) -> bool | None:
+    """Check the starter and its children for a visible Windows launcher window."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    try:
+        pids = {pid, *(child.pid for child in psutil.Process(pid).children(recursive=True))}
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        return False
+    found = False
+    user32 = ctypes.windll.user32
+
+    def visit(hwnd, _):
+        nonlocal found
+        if user32.IsWindowVisible(hwnd):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value in pids:
+                found = True
+                return False
+        return True
+
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+    user32.EnumWindows(callback, 0)
+    return found
+
+
+def focus_process_window(pid: int) -> bool:
+    """Restore a visible Windows game window when a suspended process resumes."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    focused = False
+
+    def visit(hwnd, _):
+        nonlocal focused
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            focused = bool(user32.SetForegroundWindow(hwnd))
+            return False
+        return True
+
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+    user32.EnumWindows(callback, 0)
+    return focused
 
 
 def _executable(path: str) -> str:
@@ -33,10 +180,6 @@ def validate_profile_for_launch(profile: Profile) -> None:
         raise LaunchError(f"Minecraft directory not found: {directory}")
     if not os.access(directory, os.R_OK | os.X_OK):
         raise LaunchError(f"Cannot access Minecraft directory: {directory}")
-    if profile.java_path:
-        _executable(profile.java_path)
-    if profile.launcher_path and not Path(profile.launcher_path).is_file():
-        raise LaunchError(f"TLauncher path not found: {profile.launcher_path}")
 
 
 class Launcher(ABC):

@@ -1,10 +1,12 @@
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+import sys
 
 import psutil
 import pytest
 
-from app.core.process_manager import ProcessManager
+from app.core.process_manager import ProcessInfo, ProcessManager
+from app.core.launcher import DirectMinecraftService
 from app.models.profile import Profile
 
 
@@ -72,3 +74,93 @@ def test_wrong_version_is_not_owned():
         proc.create_time.return_value = 100.0
         proc.cmdline.return_value = ["java", "--gameDir", "/games/one", "--version", "26.2"]
         assert not manager.is_managed_process(333)
+
+
+def test_shared_directory_matches_actual_version_and_leaves_unknown_unmanaged():
+    manager = ProcessManager()
+    first = Profile(name="Single", minecraft_version="26.3", minecraft_directory="/games/shared")
+    second = Profile(name="Multi", minecraft_version="26.2", minecraft_directory="/games/shared")
+    process = Mock()
+    process.pid = 456
+    process.info = dict(cmdline=["java", "--gameDir", "/games/shared", "--version", "fabric-loader-0.19.5-26.2"],
+                        create_time=100.0, status=psutil.STATUS_RUNNING,
+                        memory_info=SimpleNamespace(rss=2048))
+    process.cpu_percent.return_value = 1.5
+    with patch("app.core.process_manager.psutil.process_iter", return_value=[process]):
+        found = manager.detect_minecraft_processes([first, second])
+        assert found[0].profile_id == second.id and not found[0].managed
+        process.info["cmdline"] = ["java", "--gameDir", "/games/shared", "--version", "26.9"]
+        unknown = manager.detect_minecraft_processes([first, second])
+    assert unknown[0].profile_id == "" and unknown[0].profile_name == "Unmatched Minecraft"
+
+
+def test_switch_suspends_other_game_and_resumes_selected(monkeypatch):
+    manager = ProcessManager()
+    first = Profile(name="First", minecraft_version="one")
+    second = Profile(name="Second", minecraft_version="two")
+    processes = [ProcessInfo(10, first.id, first.name, "one", "Running", 0, 0, 1, True),
+                 ProcessInfo(20, second.id, second.name, "two", "Suspended", 0, 0, 1, True)]
+    monkeypatch.setattr(manager, "detect_minecraft_processes", lambda _: processes)
+    calls = []
+    monkeypatch.setattr(manager, "suspend_process", lambda pid: calls.append(("suspend", pid)))
+    monkeypatch.setattr(manager, "resume_process", lambda pid: calls.append(("resume", pid)))
+    assert manager.switch_to_profile(second, [first, second], lambda: pytest.fail("must resume")) == (
+        20, "resumed", (10,))
+    assert calls == [("suspend", 10), ("resume", 20)]
+
+
+def test_failed_switch_restores_previous_game(monkeypatch):
+    manager = ProcessManager()
+    first = Profile(name="First", minecraft_version="one")
+    second = Profile(name="Second", minecraft_version="two")
+    processes = [ProcessInfo(10, first.id, first.name, "one", "Running", 0, 0, 1, True)]
+    monkeypatch.setattr(manager, "detect_minecraft_processes", lambda _: processes)
+    calls = []
+    monkeypatch.setattr(manager, "suspend_process", lambda pid: calls.append(("suspend", pid)))
+    monkeypatch.setattr(manager, "resume_process", lambda pid: calls.append(("resume", pid)))
+    def fail():
+        raise RuntimeError("launch failed")
+    with pytest.raises(RuntimeError, match="launch failed"):
+        manager.switch_to_profile(second, [first, second], fail)
+    assert calls == [("suspend", 10), ("resume", 10)]
+
+
+def test_two_test_owned_processes_can_sleep_and_resume(tmp_path):
+    manager = ProcessManager()
+    launcher = DirectMinecraftService()
+    profiles = []
+    for version in ("one", "two"):
+        directory = tmp_path / version
+        directory.mkdir()
+        profiles.append(Profile(name=version, minecraft_version=version,
+                                minecraft_directory=str(directory),
+                                direct_command=[sys.executable, "-c", "import time; time.sleep(30)",
+                                                "--gameDir", "{minecraft_directory}",
+                                                "--version", "{minecraft_version}"]))
+    first, second = profiles
+    pids = []
+    try:
+        first_pid, action, previous = manager.switch_to_profile(first, profiles, lambda: launcher.launch(first))
+        pids.append(first_pid)
+        assert action == "started" and previous == ()
+        second_pid, action, previous = manager.switch_to_profile(second, profiles, lambda: launcher.launch(second))
+        pids.append(second_pid)
+        assert action == "started" and previous == (first_pid,)
+        statuses = {item.pid: item.status for item in manager.detect_minecraft_processes(profiles)}
+        assert statuses[first_pid] == "Suspended"
+        assert statuses[second_pid] == "Running"
+        resumed_pid, action, previous = manager.switch_to_profile(first, profiles, lambda: pytest.fail("must resume"))
+        assert (resumed_pid, action, previous) == (first_pid, "resumed", (second_pid,))
+        statuses = {item.pid: item.status for item in manager.detect_minecraft_processes(profiles)}
+        assert statuses[first_pid] == "Running"
+        assert statuses[second_pid] == "Suspended"
+    finally:
+        for pid in pids:
+            try:
+                process = psutil.Process(pid)
+                if process.status() == psutil.STATUS_STOPPED:
+                    process.resume()
+                process.kill()
+                process.wait(timeout=5)
+            except psutil.NoSuchProcess:
+                pass

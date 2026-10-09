@@ -2,10 +2,14 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QVBoxLayout)
 
+from app.core.discovery import DiscoveryResult, missing_settings
+
 
 class SettingsDialog(QDialog):
-    def __init__(self, values: dict, welcome=False, parent=None):
+    def __init__(self, values: dict, welcome=False, parent=None,
+                 discovery: DiscoveryResult | None = None):
         super().__init__(parent)
+        self.discovery = discovery or DiscoveryResult()
         self.setWindowTitle("Welcome to MineSwitch" if welcome else "Settings")
         self.setMinimumWidth(540)
         layout = QVBoxLayout(self)
@@ -36,6 +40,9 @@ class SettingsDialog(QDialog):
         self.confirm_stop = QCheckBox()
         self.confirm_stop.setChecked(values["confirm_before_stopping"])
         form.addRow("Confirm before stopping", self.confirm_stop)
+        detect = QPushButton("Use detected paths from this PC")
+        detect.clicked.connect(self.fill_detected)
+        layout.addWidget(detect)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         if welcome:
             buttons.button(QDialogButtonBox.StandardButton.Save).setText("Continue")
@@ -58,3 +65,10 @@ class SettingsDialog(QDialog):
                     refresh_interval=self.interval.value(),
                     start_minimized=self.minimized.isChecked(),
                     confirm_before_stopping=self.confirm_stop.isChecked())
+
+    def fill_detected(self):
+        patch = missing_settings(self.values(), self.discovery, replace_existing=True)
+        for field, widget in (("tlauncher_path", self.launcher),
+                              ("minecraft_directory", self.directory), ("java_path", self.java)):
+            if field in patch:
+                widget.setText(patch[field])

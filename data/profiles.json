@@ -1,16 +1,38 @@
 [
   {
-    "id": "single-player", "name": "Single Player", "minecraft_version": "26.3",
-    "profile_type": "singleplayer", "minecraft_directory": "", "launcher_path": "",
-    "java_path": "", "ram": "4096M", "java_arguments": [], "launcher_arguments": [],
+    "id": "single-player",
+    "name": "Single Player",
+    "minecraft_version": "fabric-loader-0.19.5-26.3",
+    "profile_type": "singleplayer",
+    "minecraft_directory": "C:\\Users\\harip\\AppData\\Roaming\\.minecraft",
+    "launcher_path": "C:\\Users\\harip\\AppData\\Roaming\\.minecraft\\TLauncher.exe",
+    "java_path": "C:\\Program Files\\Java\\jdk-21\\bin\\java.exe",
+    "ram": "512M",
+    "java_arguments": [],
+    "launcher_arguments": [],
     "description": "Configure a launch command or TLauncher path before launching.",
-    "launch_mode": "direct", "direct_command": [], "created_at": "", "updated_at": ""
+    "created_at": "",
+    "updated_at": "2026-10-09T08:54:47.440703+00:00",
+    "launch_mode": "installed",
+    "direct_command": [],
+    "offline_username": "kanguva67"
   },
   {
-    "id": "multiplayer", "name": "Multiplayer", "minecraft_version": "26.2",
-    "profile_type": "multiplayer", "minecraft_directory": "", "launcher_path": "",
-    "java_path": "", "ram": "4096M", "java_arguments": [], "launcher_arguments": [],
+    "id": "multiplayer",
+    "name": "Multiplayer",
+    "minecraft_version": "Fabric 26.2",
+    "profile_type": "multiplayer",
+    "minecraft_directory": "C:\\Users\\harip\\AppData\\Roaming\\.minecraft",
+    "launcher_path": "C:\\Users\\harip\\AppData\\Roaming\\.minecraft\\TLauncher.exe",
+    "java_path": "C:\\Program Files\\Java\\jdk-21\\bin\\java.exe",
+    "ram": "512M",
+    "java_arguments": [],
+    "launcher_arguments": [],
     "description": "Configure a launch command or TLauncher path before launching.",
-    "launch_mode": "direct", "direct_command": [], "created_at": "", "updated_at": ""
+    "created_at": "",
+    "updated_at": "2026-10-09T08:54:47.451234+00:00",
+    "launch_mode": "installed",
+    "direct_command": [],
+    "offline_username": "kanguva67"
   }
 ]

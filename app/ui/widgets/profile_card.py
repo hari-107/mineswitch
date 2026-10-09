@@ -1,5 +1,5 @@
 from PySide6.QtCore import Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 
 class ProfileCard(QFrame):
@@ -8,7 +8,7 @@ class ProfileCard(QFrame):
     duplicate_requested = Signal(str)
     delete_requested = Signal(str)
 
-    def __init__(self, profile, status="Ready", parent=None):
+    def __init__(self, profile, status="Ready", command="", parent=None):
         super().__init__(parent)
         self.setObjectName("card")
         self.setMinimumWidth(275)
@@ -19,8 +19,16 @@ class ProfileCard(QFrame):
         layout.addWidget(title)
         layout.addWidget(QLabel(f"Minecraft {profile.minecraft_version}  ·  {profile.profile_type}"))
         layout.addWidget(QLabel(f"● {status}"))
+        if command:
+            layout.addWidget(QLabel("Command from this PC:"))
+            self.command_preview = QLineEdit(command)
+            self.command_preview.setReadOnly(True)
+            self.command_preview.setToolTip(command)
+            layout.addWidget(self.command_preview)
         row = QHBoxLayout()
-        for caption, signal in [("Launch", self.launch_requested), ("Edit", self.edit_requested),
+        launch_text = ("Switch / Resume" if profile.launch_mode == "installed" else
+                       "Open TLauncher" if profile.launch_mode == "tlauncher" else "Launch")
+        for caption, signal in [(launch_text, self.launch_requested), ("Edit", self.edit_requested),
                                 ("Duplicate", self.duplicate_requested), ("Delete", self.delete_requested)]:
             button = QPushButton(caption)
             button.clicked.connect(lambda _, s=signal, pid=profile.id: s.emit(pid))
