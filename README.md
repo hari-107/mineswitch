@@ -2,6 +2,8 @@
 
 MineSwitch is a local Python desktop application for launching installed Minecraft versions and switching among game processes. It uses PySide6, psutil, minecraft-launcher-lib, and a JSON profile file.
 
+[Run MineSwitch](#run) · [Switch games](#switching-games) · [Set up mods](#mods-and-separate-game-folders) · [FAQ](#faq)
+
 ## Requirements
 
 - Linux or Windows with a graphical desktop
@@ -92,3 +94,49 @@ Tests use temporary files and short-lived test processes. GUI tests run offscree
 ## Desktop launcher
 
 To add an application menu entry, copy `mineswitch.desktop.example` to `~/.local/share/applications/mineswitch.desktop` and replace the placeholder in `Exec` with the absolute path to your Python interpreter and this repository's `main.py`.
+
+## FAQ
+
+### Why use Python when Minecraft is written in Java?
+
+Minecraft runs in its own Java process. MineSwitch uses Python to find installed versions, build launch commands and manage those processes. PySide6 provides the desktop interface, and psutil lets MineSwitch pause, resume and monitor games on Linux and Windows. You need Python to [run MineSwitch from source](#run) and a compatible Java runtime for each game version.
+
+### Would rewriting MineSwitch in Java improve my FPS?
+
+A launcher rewrite alone is unlikely to improve FPS. Minecraft handles rendering and game logic in its own process. If memory is tight, check the RAM figures under **Active Processes** and try **Shut down** when switching.
+
+### Does MineSwitch start every version it finds?
+
+No. Opening MineSwitch scans your installations. You choose which game to start. For example, switching from 26.3 to 26.2 pauses 26.3 by default. Switching back pauses 26.2 and wakes the same 26.3 session.
+
+### Why is my installed version missing from the picker?
+
+Hover over the scan summary to see why a version is unavailable. Check the exact folder name under `versions`, the required Java runtime, libraries and any parent version. MineSwitch uses files already on your PC. Use your usual launcher to install missing files, then reopen MineSwitch.
+
+### Should I use Sleep or Shut down?
+
+Choose **Sleep** for quicker returns to an open game. A sleeping game still holds memory. Choose **Shut down** to free that memory if you can wait for a fresh launch next time. Save your world first. Change this under **Settings → Previous game on switch**.
+
+### Why does the game use more than 512 MB of RAM?
+
+The starter profiles set a 512 MB limit on the Java heap. The JVM and native libraries also use memory. If a modpack runs out of heap space, open **Edit → RAM** and raise the limit to a value your PC can support.
+
+### Why are some mods skipped, or why are my new mods missing?
+
+A shared Fabric mod may target a different Minecraft or loader version. Hover over the mod count to see the selected folder and skipped files. An empty [version-specific folder](#mods-and-separate-game-folders) also takes priority over shared mods. After changing a pack, fully close and relaunch that game. Resuming keeps the mods already loaded.
+
+### Can I open the same world in two versions if one is asleep?
+
+No. A paused game can still have the world open. Save and exit the world first. Use separate **Game instance folder** paths to keep each version's saves, mods and settings apart.
+
+### What happens if the new game takes a long time or crashes?
+
+MineSwitch shows elapsed loading time. It lets the game keep loading after the startup checks end. If the game exits during those checks, MineSwitch tries to resume the game it just paused. For an installed version, check `logs/game-<profile-id>.log` for the launch error.
+
+### What happens when I close MineSwitch?
+
+MineSwitch wakes games it paused, so several games may run at once after you exit. Close any games you no longer need first. A new MineSwitch session can display games left open by the previous session, but it cannot control them.
+
+### Does the Multiplayer profile host a LAN server or sign me in?
+
+No. It's a launch profile. MineSwitch doesn't host a server or sign you in to Microsoft. [Installed mode](#configuring-a-profile) uses an offline username. Realms and servers that require authentication need a signed-in session.
