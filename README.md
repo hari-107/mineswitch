@@ -1,8 +1,8 @@
 # MineSwitch
 
-MineSwitch is a local Python desktop application for launching installed Minecraft versions and switching among game processes. It uses PySide6, psutil, minecraft-launcher-lib, and a JSON profile file.
+MineSwitch is an open-source Python desktop app for launching installed Minecraft versions and switching between them. It runs locally and uses PySide6, psutil, minecraft-launcher-lib, and a JSON profile file.
 
-[Run MineSwitch](#run) · [Switch games](#switching-games) · [Set up mods](#mods-and-separate-game-folders) · [FAQ](#faq)
+[Run MineSwitch](#run) · [Switch games](#switching-games) · [Set up mods](#mods-and-separate-game-folders) · [FAQ](#faq) · [Contribute](#open-source-and-contributions)
 
 ## Requirements
 
@@ -140,3 +140,12 @@ MineSwitch wakes games it paused, so several games may run at once after you exi
 ### Does the Multiplayer profile host a LAN server or sign me in?
 
 No. It's a launch profile. MineSwitch doesn't host a server or sign you in to Microsoft. [Installed mode](#configuring-a-profile) uses an offline username. Realms and servers that require authentication need a signed-in session.
+
+## Open source and contributions
+
+[MineSwitch](https://github.com/hari-107/mineswitch) is available under the [MIT License](LICENSE). You can use, modify and share the code, including commercially. Keep the copyright and license notices with copies or substantial portions of the software.
+
+Contributions are welcome, even if you've never written Python. A report about a missing Minecraft version, a test on Windows or Linux, or a clearer setup instruction can help other players.
+
+- [Report a bug or suggest a feature](https://github.com/hari-107/mineswitch/issues). Tell us what you tried, what you expected and what happened.
+- [Read the contribution guide](CONTRIBUTING.md) to set up a development copy, run the tests and submit a pull request.
