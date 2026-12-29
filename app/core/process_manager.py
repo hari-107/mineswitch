@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from datetime import timedelta
 import logging
+import os
 from pathlib import Path
 import time
 
@@ -13,6 +14,30 @@ log = logging.getLogger("mineswitch.processes")
 MAIN_CLASSES = ("net.minecraft.client.main.Main", "net.minecraft.launchwrapper.Launch",
                 "cpw.mods.modlauncher.Launcher", "org.quiltmc.loader.impl.launch.knot.KnotClient",
                 "net.fabricmc.loader.impl.launch.knot.KnotClient")
+
+
+def _close_windows_game(pid: int) -> bool:
+    """Request a normal window close. psutil.terminate() is a force kill on Windows."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    sent = False
+
+    def visit(hwnd, _):
+        nonlocal sent
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+        if owner.value == pid and user32.IsWindowVisible(hwnd):
+            sent = bool(user32.PostMessageW(hwnd, 0x0010, 0, 0))  # WM_CLOSE
+        return not sent
+
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)(visit)
+    user32.EnumWindows(callback, 0)
+    return sent
 
 
 @dataclass
@@ -39,6 +64,7 @@ class ProcessManager:
         self._owned_directories: dict[int, str] = {}
         self._owned_versions: dict[int, str] = {}
         self._launchers: dict[int, tuple[float, str]] = {}
+        self._suspended: dict[int, psutil.Process] = {}
         self._last_detected: set[int] = set()
 
     def register(self, pid: int, profile_id: str, directory: str, version: str, launcher: bool = False) -> None:
@@ -138,7 +164,7 @@ class ProcessManager:
                                and self._directory_match(cmd, self._owned_directories.get(pid, ""))
                                and (actual_version is None or
                                     version_matches(actual_version, owned_profile.minecraft_version)))
-                directory_matches = [p for p in profiles if self._directory_match(cmd, p.minecraft_directory)]
+                directory_matches = [p for p in profiles if self._directory_match(cmd, p.game_directory)]
                 if not directory_matches:
                     continue
                 if managed:
@@ -175,31 +201,35 @@ class ProcessManager:
         try:
             if proc.status() == psutil.STATUS_STOPPED:
                 proc.resume()
-            proc.terminate()
-            proc.wait(timeout=timeout)
-            self._owned.pop(pid, None)
-            self._owned_directories.pop(pid, None)
-            self._owned_versions.pop(pid, None)
-            log.info("Process stop: PID %s", pid)
-            return True
-        except psutil.TimeoutExpired:
-            if force:
+            self._suspended.pop(pid, None)
+            if os.name == "nt":
+                if not _close_windows_game(pid) and not force:
+                    return False
+            else:
+                proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+            except psutil.TimeoutExpired:
+                if not force:
+                    return False
                 proc.kill()
                 proc.wait(timeout=timeout)
-                self._owned.pop(pid, None)
-                self._owned_directories.pop(pid, None)
-                self._owned_versions.pop(pid, None)
                 log.warning("Process force-kill: PID %s", pid)
-                return True
-            return False
         except psutil.NoSuchProcess:
-            self._owned.pop(pid, None)
-            self._owned_directories.pop(pid, None)
-            self._owned_versions.pop(pid, None)
-            return True
+            pass
+        self._suspended.pop(pid, None)
+        self._owned.pop(pid, None)
+        self._owned_directories.pop(pid, None)
+        self._owned_versions.pop(pid, None)
+        log.info("Process stop: PID %s", pid)
+        return True
 
     def suspend_process(self, pid: int) -> None:
-        self._require_owned(pid).suspend()
+        proc = self._require_owned(pid)
+        if proc.status() == psutil.STATUS_STOPPED:
+            return
+        proc.suspend()
+        self._suspended[pid] = proc
         try:
             self._trim_suspended_memory(pid)
         except OSError:
@@ -209,7 +239,6 @@ class ProcessManager:
     @staticmethod
     def _trim_suspended_memory(pid: int) -> None:
         """Ask Windows to page out a sleeping game without changing its heap limit."""
-        import os
         if os.name != "nt":
             return
         import ctypes
@@ -235,29 +264,69 @@ class ProcessManager:
 
     def resume_process(self, pid: int) -> None:
         self._require_owned(pid).resume()
+        self._suspended.pop(pid, None)
         log.info("Process resume: PID %s", pid)
 
-    def switch_to_profile(self, profile, profiles: list, launch) -> tuple[int, str, tuple[int, ...]]:
-        """Sleep other owned games, then resume or start the selected version."""
+    def resume_suspended_on_exit(self) -> list[int]:
+        """Undo only our suspensions, including games whose profile was edited or removed."""
+        failed = []
+        for pid, proc in list(self._suspended.items()):
+            try:
+                # The original psutil handle also checks for PID reuse.
+                if proc.is_running() and proc.status() == psutil.STATUS_STOPPED:
+                    self.resume_process(pid)
+            except psutil.NoSuchProcess:
+                pass
+            except (psutil.Error, OSError):
+                log.exception("Could not resume PID %s on exit", pid)
+                failed.append(pid)
+                continue
+            self._suspended.pop(pid, None)
+        return failed
+
+    def switch_to_profile(self, profile, profiles: list, launch, *, switch_action: str = "sleep",
+                          resume_pid: int | None = None, preflight=None) -> tuple[int, str, tuple[int, ...]]:
+        """Finish pausing or closing the active game before running the next one."""
+        if switch_action not in ("sleep", "stop"):
+            raise ValueError("Unknown switch action")
         processes = self.detect_minecraft_processes(profiles)
+        # A profile may have been edited or removed while its JVM was running.
+        visible = {item.pid for item in processes}
+        for pid in self._owned.keys() - visible:
+            if self.is_managed_process(pid):
+                raise RuntimeError(f"Game {pid} no longer matches a profile. Close it before switching.")
         selected = [item for item in processes if item.profile_id == profile.id]
-        if any(not item.managed for item in selected):
-            raise PermissionError("This version is already running outside MineSwitch; close it before switching")
-        others = [item for item in processes if item.managed and item.profile_id != profile.id
+        if any(not item.managed and (item.status != "Suspended" or item.profile_id == profile.id)
+               for item in processes):
+            raise PermissionError("Minecraft is running outside this MineSwitch session. Close it before switching.")
+        if resume_pid is not None:
+            selected = [item for item in selected if item.pid == resume_pid]
+            if not selected:
+                raise PermissionError("The selected game is no longer managed by MineSwitch")
+        if len(selected) > 1:
+            raise RuntimeError("Multiple copies of this profile are open. Select one in Active Processes.")
+        target = selected[0] if selected else None
+        if target is None and preflight is not None:
+            preflight()
+        others = [item for item in processes if item.managed and item is not target
                   and item.status != "Suspended"]
         sleeping = []
         try:
             for item in others:
-                self.suspend_process(item.pid)
-                sleeping.append(item.pid)
-            if selected:
-                current = selected[0]
-                if current.status == "Suspended":
-                    self.resume_process(current.pid)
-                    return current.pid, "resumed", tuple(sleeping)
-                return current.pid, "active", tuple(sleeping)
+                if switch_action == "stop":
+                    if not self.stop_process(item.pid, timeout=15):
+                        raise RuntimeError(f"{item.profile_name} is still open. Close it and try switching again.")
+                else:
+                    self.suspend_process(item.pid)
+                    sleeping.append(item.pid)
+                    self._wait_for_suspension(item.pid)
+            if target:
+                if target.status == "Suspended":
+                    self.resume_process(target.pid)
+                    return target.pid, "resumed", tuple(sleeping)
+                return target.pid, "active", tuple(sleeping)
             process = launch()
-            self.register(process.pid, profile.id, profile.minecraft_directory,
+            self.register(process.pid, profile.id, profile.game_directory,
                           profile.minecraft_version)
             return process.pid, "started", tuple(sleeping)
         except Exception:
@@ -267,3 +336,16 @@ class ProcessManager:
                 except Exception:
                     log.exception("Could not resume PID %s after switch failure", pid)
             raise
+
+    def _wait_for_suspension(self, pid: int) -> None:
+        proc = self._suspended.get(pid)
+        if proc is None:
+            return
+        deadline = time.monotonic() + 2
+        try:
+            while proc.status() != psutil.STATUS_STOPPED:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Game {pid} did not pause. Switch cancelled.")
+                time.sleep(0.02)
+        except psutil.NoSuchProcess:
+            self._suspended.pop(pid, None)

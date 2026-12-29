@@ -6,23 +6,28 @@ from pathlib import Path
 import tempfile
 
 from app.models.profile import Profile, new_id, timestamp
-from app.utils.paths import PROFILES_FILE
+from app.utils.paths import PROFILES_FILE, STARTER_PROFILES_FILE, clear_foreign_paths
 
 log = logging.getLogger("mineswitch.profiles")
 
 
 class ProfileManager:
-    def __init__(self, path: Path = PROFILES_FILE):
-        self.path = Path(path)
+    def __init__(self, path: Path | None = None):
+        self.path = Path(path) if path is not None else PROFILES_FILE
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
-            self._write([])
+            starter = STARTER_PROFILES_FILE
+            self._write(self._read(starter) if path is None and starter.is_file() else [])
 
-    def _read(self) -> list[Profile]:
-        with self.path.open(encoding="utf-8") as handle:
+    def _read(self, source: Path | None = None) -> list[Profile]:
+        with (source or self.path).open(encoding="utf-8") as handle:
             data = json.load(handle)
         if not isinstance(data, list):
             raise ValueError("Profile database must contain a JSON list")
+        for item in data:
+            if not isinstance(item, dict):
+                raise ValueError("Each saved profile must be a JSON object")
+            clear_foreign_paths(item, ("minecraft_directory", "instance_directory", "launcher_path", "java_path"))
         return [Profile.from_dict(item) for item in data]
 
     def _write(self, profiles: list[Profile]) -> None:

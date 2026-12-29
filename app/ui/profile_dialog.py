@@ -33,6 +33,8 @@ class ProfileDialog(QDialog):
         self.mode.addItems(["installed", "direct", "tlauncher"])
         self.mode.setCurrentText(profile.launch_mode if profile else "installed")
         self.directory = QLineEdit(profile.minecraft_directory if profile else "")
+        self.instance = QLineEdit(profile.instance_directory if profile else "")
+        self.instance.setPlaceholderText("Optional folder containing this version’s mods, config and saves")
         self.launcher = QLineEdit(profile.launcher_path if profile else "")
         self.java = QLineEdit(profile.java_path if profile else "")
         self.ram = QLineEdit(profile.ram if profile else "512M")
@@ -48,12 +50,13 @@ class ProfileDialog(QDialog):
             ("Choose local version", self.installed_versions),
             ("Profile type", self.kind), ("Launch mode", self.mode),
             ("Offline username", self.username),
-            ("Minecraft directory", self.directory), ("TLauncher path", self.launcher),
+            ("Minecraft directory", self.directory), ("Game instance folder", self.instance),
+            ("TLauncher path", self.launcher),
             ("Java executable", self.java), ("RAM", self.ram),
             ("Java arguments", self.java_args), ("Launcher arguments", self.launcher_args),
             ("Direct command", self.command), ("Description", self.description),
         ]:
-            if widget in (self.directory, self.launcher, self.java):
+            if widget in (self.directory, self.instance, self.launcher, self.java):
                 row = QHBoxLayout()
                 row.addWidget(widget)
                 browse = QPushButton("Browse")
@@ -71,8 +74,8 @@ class ProfileDialog(QDialog):
         layout.addWidget(buttons)
 
     def _browse(self, field):
-        if field is self.directory:
-            path = QFileDialog.getExistingDirectory(self, "Minecraft directory")
+        if field in (self.directory, self.instance):
+            path = QFileDialog.getExistingDirectory(self, "Game folder")
         else:
             path, _ = QFileDialog.getOpenFileName(self, "Select file")
         if path:
@@ -85,6 +88,7 @@ class ProfileDialog(QDialog):
             directory = self.discovery.game_directory_for(version)
             if directory:
                 self.directory.setText(directory)
+            self.instance.setText(self.discovery.instance_for(directory, version))
             self.mode.setCurrentText("installed")
 
     def _accept_valid(self):
@@ -116,7 +120,8 @@ class ProfileDialog(QDialog):
     def values(self) -> dict:
         return dict(name=self.name.text().strip(), minecraft_version=self.version.text().strip(),
                     profile_type=self.kind.currentText(), launch_mode=self.mode.currentText(),
-                    minecraft_directory=self.directory.text().strip(), launcher_path=self.launcher.text().strip(),
+                    minecraft_directory=self.directory.text().strip(), instance_directory=self.instance.text().strip(),
+                    launcher_path=self.launcher.text().strip(),
                     java_path=self.java.text().strip(), ram=self.ram.text().strip(),
                     java_arguments=shlex.split(self.java_args.text()),
                     launcher_arguments=shlex.split(self.launcher_args.text()),

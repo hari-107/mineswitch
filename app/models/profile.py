@@ -32,6 +32,14 @@ class Profile:
     launch_mode: str = "direct"
     direct_command: list[str] = field(default_factory=list)
     offline_username: str = ""
+    instance_directory: str = ""
+
+    @property
+    def game_directory(self) -> str:
+        """Where the running game reads saves, configuration and mods."""
+        if self.launch_mode == "installed" and self.instance_directory:
+            return self.instance_directory
+        return self.minecraft_directory
 
     def validate(self) -> None:
         if not self.id or not isinstance(self.id, str):
@@ -53,7 +61,7 @@ class Profile:
             value = getattr(self, field_name)
             if not isinstance(value, list) or any(not isinstance(item, str) or "\x00" in item for item in value):
                 raise ValueError(f"{field_name} must be an argument list")
-        for field_name in ("minecraft_directory", "launcher_path", "java_path"):
+        for field_name in ("minecraft_directory", "instance_directory", "launcher_path", "java_path"):
             value = getattr(self, field_name)
             if not isinstance(value, str) or "\x00" in value:
                 raise ValueError(f"Invalid {field_name}")

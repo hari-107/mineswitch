@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QSpinBox, QVBoxLayout)
 
@@ -29,6 +29,14 @@ class SettingsDialog(QDialog):
             browse.clicked.connect(lambda _, target=field: self._browse(target))
             row.addWidget(browse)
             form.addRow(label, row)
+        self.switch_action = QComboBox()
+        self.switch_action.addItem("Sleep and keep in memory", "sleep")
+        self.switch_action.addItem("Shut down and reload next time", "stop")
+        self.switch_action.setCurrentIndex(1 if values.get("switch_action") == "stop" else 0)
+        form.addRow("Previous game on switch", self.switch_action)
+        hint = QLabel("Shutdown requests an automatic close. Save your world before switching.")
+        hint.setWordWrap(True)
+        form.addRow("", hint)
         self.interval = QSpinBox()
         self.interval.setRange(1, 60)
         self.interval.setValue(values["refresh_interval"])
@@ -62,6 +70,7 @@ class SettingsDialog(QDialog):
         return dict(tlauncher_path=self.launcher.text().strip(),
                     minecraft_directory=self.directory.text().strip(),
                     java_path=self.java.text().strip(),
+                    switch_action=self.switch_action.currentData(),
                     refresh_interval=self.interval.value(),
                     start_minimized=self.minimized.isChecked(),
                     confirm_before_stopping=self.confirm_stop.isChecked())

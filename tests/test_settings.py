@@ -13,3 +13,8 @@ def test_settings_persist_and_validate(tmp_path):
     with pytest.raises(ValueError):
         manager.save({"refresh_interval": 0})
     assert manager.load()["refresh_interval"] == 5
+    assert manager.load()["switch_action"] == "sleep"
+    manager.save({"switch_action": "stop"})
+    assert manager.load()["switch_action"] == "stop"
+    with pytest.raises(ValueError, match="sleep or stop"):
+        manager.save({"switch_action": "kill"})

@@ -1,5 +1,6 @@
 """Bounded local discovery of Minecraft, TLauncher, and Java installations."""
 from dataclasses import dataclass, field
+import json
 import logging
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ class DiscoveryResult:
     launcher_paths: tuple[str, ...] = ()
     java_paths: tuple[str, ...] = ()
     versions_by_directory: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    instances: dict[tuple[str, str], str] = field(default_factory=dict)
 
     @property
     def installed_versions(self) -> tuple[str, ...]:
@@ -32,9 +34,35 @@ class DiscoveryResult:
 
     def game_directory_for(self, version: str) -> str:
         for directory in self.minecraft_directories:
+            if version in self.versions_by_directory.get(directory, ()):
+                return directory
+        for directory in self.minecraft_directories:
             if any(version_matches(item, version) for item in self.versions_by_directory.get(directory, ())):
                 return directory
         return self.minecraft_directories[0] if self.minecraft_directories else ""
+
+    def instance_for(self, directory: str, version: str) -> str:
+        return self.instances.get((directory, version), "")
+
+
+def _launcher_instances(directory: str, versions: tuple[str, ...]) -> dict[tuple[str, str], str]:
+    """Use an existing gameDir only if the launcher has a single choice for that version."""
+    try:
+        with (Path(directory) / "launcher_profiles.json").open(encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or not isinstance(data.get("profiles"), dict):
+        return {}
+    choices = {}
+    for entry in data["profiles"].values():
+        if not isinstance(entry, dict) or entry.get("lastVersionId") not in versions:
+            continue
+        folder = entry.get("gameDir") or directory
+        if isinstance(folder, str) and Path(folder).is_absolute() and Path(folder).is_dir():
+            choices.setdefault(entry["lastVersionId"], set()).add(str(Path(folder).resolve()))
+    return {(directory, name): next(iter(paths)) for name, paths in choices.items()
+            if len(paths) == 1 and directory not in paths}
 
 
 def _existing_unique(paths, executable=False) -> tuple[str, ...]:
@@ -57,7 +85,7 @@ def _existing_unique(paths, executable=False) -> tuple[str, ...]:
 
 
 def discover_paths(home: Path | None = None, environ: dict | None = None,
-                   system: str | None = None) -> DiscoveryResult:
+                   system: str | None = None, extra_directories: tuple[str, ...] = ()) -> DiscoveryResult:
     """Inspect known locations only; never recurse through the home directory."""
     home = Path.home() if home is None else Path(home)
     env = os.environ if environ is None else environ
@@ -70,6 +98,7 @@ def discover_paths(home: Path | None = None, environ: dict | None = None,
         game_candidates.insert(0, appdata / ".minecraft")
     if env.get("MINECRAFT_HOME"):
         game_candidates.insert(0, Path(env["MINECRAFT_HOME"]))
+    game_candidates.extend(Path(path) for path in extra_directories if path)
     game_directories = tuple(path for path in _existing_unique(game_candidates)
                              if (Path(path) / "versions").is_dir())
 
@@ -127,7 +156,10 @@ def discover_paths(home: Path | None = None, environ: dict | None = None,
             versions[directory] = ()
     log.info("Local discovery: %d game directories, %d launchers, %d Java executables, %d versions",
              len(game_directories), len(launchers), len(java_paths), sum(map(len, versions.values())))
-    return DiscoveryResult(game_directories, launchers, java_paths, versions)
+    instances = {}
+    for directory, names in versions.items():
+        instances.update(_launcher_instances(directory, names))
+    return DiscoveryResult(game_directories, launchers, java_paths, versions, instances)
 
 
 def _missing_path(value: str, directory: bool) -> bool:
@@ -167,8 +199,17 @@ def missing_profile_fields(profile: Profile, result: DiscoveryResult,
         preferred = defaults.get("minecraft_directory", "")
         directory = result.game_directory_for(profile.minecraft_version) if replace_existing else (
             preferred if preferred and Path(preferred).is_dir() else result.game_directory_for(profile.minecraft_version))
+        if (profile.launch_mode == "installed"
+                and profile.minecraft_version not in result.versions_by_directory.get(directory, ())
+                and profile.minecraft_version in result.installed_versions):
+            directory = result.game_directory_for(profile.minecraft_version)
         if directory and directory != profile.minecraft_directory:
             changes["minecraft_directory"] = directory
+    if profile.launch_mode == "installed" and not profile.instance_directory:
+        directory = changes.get("minecraft_directory", profile.minecraft_directory)
+        instance = result.instance_for(directory, profile.minecraft_version)
+        if instance:
+            changes["instance_directory"] = instance
     if replace_existing or _missing_path(profile.launcher_path, False):
         preferred = defaults.get("tlauncher_path", "")
         if preferred and Path(preferred).is_file():

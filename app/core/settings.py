@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import tempfile
 
-from app.utils.paths import SETTINGS_FILE
+from app.utils.paths import SETTINGS_FILE, clear_foreign_paths
 
 DEFAULTS = dict(tlauncher_path="", minecraft_directory="", java_path="",
-                refresh_interval=2, start_minimized=False, confirm_before_stopping=True)
+                refresh_interval=2, start_minimized=False, confirm_before_stopping=True,
+                switch_action="sleep")
 
 
 class SettingsManager:
@@ -23,10 +24,13 @@ class SettingsManager:
             return DEFAULTS.copy()
         with self.path.open(encoding="utf-8") as handle:
             data = json.load(handle)
+        clear_foreign_paths(data, ("minecraft_directory", "tlauncher_path", "java_path"))
         return {**DEFAULTS, **data}
 
     def save(self, values: dict) -> None:
         data = {**DEFAULTS, **values}
+        if data["switch_action"] not in ("sleep", "stop"):
+            raise ValueError("Choose sleep or stop for the previous game")
         if not isinstance(data["refresh_interval"], int) or not 1 <= data["refresh_interval"] <= 60:
             raise ValueError("Refresh interval must be between 1 and 60 seconds")
         self.path.parent.mkdir(parents=True, exist_ok=True)

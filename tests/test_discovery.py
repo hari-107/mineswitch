@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from app.core.discovery import (discover_paths, missing_profile_fields,
@@ -140,3 +141,26 @@ def test_explicit_rescan_replaces_existing_launcher_and_java(tmp_path):
     updated = profiles.get_profile(profile.id)
     assert updated.launcher_path == str(new_launcher)
     assert updated.java_path == str(new_java)
+
+
+def test_custom_installation_and_unique_launcher_instance(tmp_path):
+    default = tmp_path / ".minecraft"
+    root = tmp_path / "custom"
+    _file(default / "versions/Fabric 26.3/Fabric 26.3.json")
+    _file(root / "versions/26.3/26.3.json")
+    instance = tmp_path / "pack"
+    instance.mkdir()
+    profiles = {"one": {"lastVersionId": "26.3", "gameDir": str(instance)}}
+    config = root / "launcher_profiles.json"
+    config.write_text(json.dumps({"profiles": profiles}))
+    result = discover_paths(home=tmp_path, environ={}, extra_directories=(str(root),))
+    assert result.game_directory_for("26.3") == str(root)
+    assert result.instance_for(str(root), "26.3") == str(instance)
+    profile = Profile(name="Vanilla", minecraft_version="26.3", launch_mode="installed")
+    fields = missing_profile_fields(profile, result, {"minecraft_directory": str(default)})
+    assert fields["minecraft_directory"] == str(root)
+    assert fields["instance_directory"] == str(instance)
+    profiles["two"] = {"lastVersionId": "26.3"}
+    config.write_text(json.dumps({"profiles": profiles}))
+    result = discover_paths(home=tmp_path, environ={}, extra_directories=(str(root),))
+    assert result.instance_for(str(root), "26.3") == ""

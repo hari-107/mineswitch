@@ -154,6 +154,9 @@ def test_two_test_owned_processes_can_sleep_and_resume(tmp_path):
         statuses = {item.pid: item.status for item in manager.detect_minecraft_processes(profiles)}
         assert statuses[first_pid] == "Running"
         assert statuses[second_pid] == "Suspended"
+        assert manager.resume_suspended_on_exit() == []
+        statuses = {item.pid: item.status for item in manager.detect_minecraft_processes(profiles)}
+        assert statuses == {first_pid: "Running", second_pid: "Running"}
     finally:
         for pid in pids:
             try:
@@ -164,3 +167,76 @@ def test_two_test_owned_processes_can_sleep_and_resume(tmp_path):
                 process.wait(timeout=5)
             except psutil.NoSuchProcess:
                 pass
+
+
+def test_exit_only_undoes_current_session_suspensions(monkeypatch):
+    manager = ProcessManager()
+    handles = {pid: Mock() for pid in range(1, 6)}
+    monkeypatch.setattr(manager, "_require_owned", handles.__getitem__)
+    monkeypatch.setattr(manager, "_trim_suspended_memory", lambda pid: None)
+    for pid, proc in handles.items():
+        proc.status.return_value = psutil.STATUS_STOPPED if pid == 1 else psutil.STATUS_RUNNING
+        manager.suspend_process(pid)
+        proc.status.return_value = psutil.STATUS_STOPPED
+    handles[1].suspend.assert_not_called()  # Already stopped by another program.
+    handles[2].is_running.return_value = False  # Exited or PID reused.
+    manager.resume_process(3)  # A later external suspension does not belong to us.
+    handles[4].resume.side_effect = psutil.AccessDenied(4)
+
+    assert manager.resume_suspended_on_exit() == [4]
+    handles[1].resume.assert_not_called()
+    handles[2].resume.assert_not_called()
+    handles[3].resume.assert_called_once()
+    handles[5].resume.assert_called_once()
+    handles[4].resume.side_effect = None
+    assert manager.resume_suspended_on_exit() == []
+    assert handles[4].resume.call_count == 2
+    handles[5].resume.assert_called_once()
+
+
+def test_shutdown_waits_for_previous_game_and_never_forces(monkeypatch):
+    manager = ProcessManager()
+    first = Profile(name="First", minecraft_version="one")
+    second = Profile(name="Second", minecraft_version="two", launch_mode="installed",
+                     instance_directory="/custom/pack")
+    running = ProcessInfo(10, first.id, first.name, "one", "Running", 0, 0, 1, True)
+    monkeypatch.setattr(manager, "detect_minecraft_processes", lambda _: [running])
+    stop = Mock(return_value=False)
+    monkeypatch.setattr(manager, "stop_process", stop)
+    launch = Mock(return_value=SimpleNamespace(pid=20))
+    register = Mock()
+    monkeypatch.setattr(manager, "register", register)
+    with pytest.raises(ValueError, match="missing game folder"):
+        manager.switch_to_profile(second, [first, second], launch, switch_action="stop",
+                                  preflight=Mock(side_effect=ValueError("missing game folder")))
+    stop.assert_not_called()
+    with pytest.raises(RuntimeError, match="still open"):
+        manager.switch_to_profile(second, [first, second], launch, switch_action="stop")
+    stop.assert_called_once_with(10, timeout=15)
+    launch.assert_not_called()
+    stop.return_value = True
+    assert manager.switch_to_profile(second, [first, second], launch, switch_action="stop") == (
+        20, "started", ())
+    register.assert_called_once_with(20, second.id, "/custom/pack", "two")
+
+
+def test_manual_resume_pauses_the_active_game_first(monkeypatch):
+    manager = ProcessManager()
+    first = Profile(name="First", minecraft_version="one")
+    second = Profile(name="Second", minecraft_version="two")
+    running = ProcessInfo(10, first.id, first.name, "one", "Running", 0, 0, 1, True)
+    paused = ProcessInfo(20, second.id, second.name, "two", "Suspended", 0, 0, 1, True)
+    monkeypatch.setattr(manager, "detect_minecraft_processes", lambda _: [running, paused])
+    calls = []
+    monkeypatch.setattr(manager, "suspend_process", lambda pid: calls.append(("sleep", pid)))
+    monkeypatch.setattr(manager, "_wait_for_suspension", lambda pid: calls.append(("wait", pid)))
+    monkeypatch.setattr(manager, "resume_process", lambda pid: calls.append(("resume", pid)))
+    manager.switch_to_profile(second, [first, second], None, resume_pid=20)
+    assert calls == [("sleep", 10), ("wait", 10), ("resume", 20)]
+    calls.clear()
+    with pytest.raises(PermissionError):
+        manager.switch_to_profile(second, [first, second], None, resume_pid=30)
+    running.managed = False
+    with pytest.raises(PermissionError):
+        manager.switch_to_profile(second, [first, second], None, resume_pid=20)
+    assert not calls

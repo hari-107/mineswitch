@@ -1,11 +1,13 @@
 """Native dashboard and safe profile-switch workflow."""
 import logging
 import os
+from dataclasses import replace
 import shlex
 import subprocess
+import time
 
 import psutil
-from PySide6.QtCore import QThreadPool, QTimer
+from PySide6.QtCore import Qt, QThreadPool, QTimer
 from PySide6.QtWidgets import (QComboBox, QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMessageBox,
                                QPushButton, QScrollArea, QVBoxLayout, QWidget)
 
@@ -18,6 +20,7 @@ from app.core.settings import SettingsManager
 from app.models.profile import Profile
 from app.services.tlauncher import TLauncherService
 from app.services.installed_minecraft import InstalledMinecraftService, default_username
+from app.utils.paths import LOG_DIR
 from app.ui.profile_dialog import ProfileDialog
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.widgets.process_card import ProcessCard
@@ -56,6 +59,10 @@ class MainWindow(QMainWindow):
         self._launcher_seen_windows = set()
         self._launcher_statuses = {}
         self._startup_watch_pid = None
+        self._foreground_pid = None
+        self._pending_launch = None
+        self._startup_started = 0.0
+        self._startup_log_offset = 0
         self.setWindowTitle("MineSwitch")
         self.resize(1000, 720)
         self.setStyleSheet(STYLE)
@@ -95,7 +102,13 @@ class MainWindow(QMainWindow):
         section.addWidget(scan)
         layout.addLayout(section)
         self.discovery_status = QLabel("Scanning installed Minecraft versions and Java…")
+        self.discovery_status.setWordWrap(True)
         layout.addWidget(self.discovery_status)
+        self.version_details = QLabel()
+        self.version_details.setWordWrap(True)
+        self.version_details.setTextFormat(Qt.TextFormat.PlainText)
+        self.version_picker.currentIndexChanged.connect(self._show_version_details)
+        layout.addWidget(self.version_details)
         self.launch_status = QLabel("")
         self.launch_status.setWordWrap(True)
         layout.addWidget(self.launch_status)
@@ -109,7 +122,7 @@ class MainWindow(QMainWindow):
         self.process_layout = QVBoxLayout(self.process_host)
         layout.addWidget(self.process_host)
         layout.addStretch()
-        self.refresh_profiles()
+        self.refresh_profiles(scanning=True)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_processes)
         self.timer.start(self.settings["refresh_interval"] * 1000)
@@ -155,29 +168,39 @@ class MainWindow(QMainWindow):
             if item.widget():
                 item.widget().deleteLater()
 
-    def refresh_profiles(self):
+    @staticmethod
+    def _profile_preview(profile):
+        if profile.launch_mode == "installed":
+            _, mods = InstalledMinecraftService().prepare(profile)
+            summary = f"{mods.summary} • " if mods else ""
+            return f"{summary}Java heap {profile.ram} • offline"
+        service = TLauncherService() if profile.launch_mode == "tlauncher" else DirectMinecraftService()
+        command = service.build_command(profile)
+        return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
+
+    def refresh_profiles(self, *, scanning=False):
         self._clear(self.profiles_layout)
         try:
             profiles = self.manager.get_profiles()
         except Exception as exc:
             self.error(exc)
             return
-        running = {p.profile_id for p in self._last_processes}
+        running = {p.profile_id: "Loading…" if p.pid == self._startup_watch_pid else p.status
+                   for p in self._last_processes}
         for profile in profiles:
             command_text = ""
-            try:
-                service = (InstalledMinecraftService() if profile.launch_mode == "installed" else
-                           TLauncherService() if profile.launch_mode == "tlauncher" else DirectMinecraftService())
-                command = service.build_command(profile)
-                command_text = (f"{profile.minecraft_version} • Java heap {profile.ram} • offline"
-                                if profile.launch_mode == "installed" else
-                                subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command))
-                status = "Running" if profile.id in running else "Ready"
-            except Exception:
-                status = "Running" if profile.id in running else "Needs setup"
-            if profile.id not in running and profile.id in self._launcher_statuses:
-                status = self._launcher_statuses[profile.id]
-            card = ProfileCard(profile, status, command_text)
+            setup_error = ""
+            if scanning and profile.launch_mode == "installed":
+                status = "Checking installation…"
+            else:
+                try:
+                    command_text = self._profile_preview(profile)
+                    status = "Ready"
+                except Exception as exc:
+                    status = "Needs setup"
+                    setup_error = str(exc)
+            status = running.get(profile.id, self._launcher_statuses.get(profile.id, status))
+            card = ProfileCard(profile, status, command_text, setup_error=setup_error)
             card.launch_requested.connect(self.launch_profile)
             card.edit_requested.connect(self.edit_profile)
             card.duplicate_requested.connect(self.duplicate_profile)
@@ -200,20 +223,24 @@ class MainWindow(QMainWindow):
             return
         first_launch = self.settings_manager.first_launch and not self._startup_discovery_done
         self.discovery_status.setText("Scanning known installation locations…")
-        self._run(discover_paths,
+        self._run(self._scan_local_versions,
                   lambda result: self._discovery_ready(result, first_launch, replace_existing),
                   lambda exc: self._discovery_failed(exc, first_launch))
 
-    def _discovery_ready(self, result, first_launch, replace_existing=False):
+    def _discovery_ready(self, scan, first_launch, replace_existing=False):
+        result, runnable, self._unavailable_versions = scan
         self.discovery = result
         try:
             changes = apply_discovery(self.settings_manager, self.manager, result, replace_existing)
             self.settings = self.settings_manager.load()
-            self._show_installed_versions(result)
+            self.version_picker.clear()
+            for version, mods in runnable.items():
+                self.version_picker.addItem(version, mods)
+            self._show_version_details()
+            self.switch_version_button.setEnabled(bool(runnable))
             self.refresh_profiles()
-            versions = ", ".join(self.version_picker.itemText(index)
-                                 for index in range(min(self.version_picker.count(), 4))) or "none found"
-            unavailable = len(result.installed_versions) - self.version_picker.count()
+            versions = ", ".join(list(runnable)[:4]) or "none found"
+            unavailable = len(self._unavailable_versions)
             self.discovery_status.setText(
                 f"Runnable versions: {versions}    ·    Unavailable: {unavailable}"
                 f"    ·    Java: {'found' if result.java_paths else 'not found'}"
@@ -240,37 +267,60 @@ class MainWindow(QMainWindow):
         self._startup_discovery_done = True
         self.refresh_processes()
 
-    def _show_installed_versions(self, result):
-        self.version_picker.clear()
-        self._unavailable_versions = []
+    def _scan_local_versions(self):
+        """Check local metadata and libraries in the discovery worker."""
+        profiles = self.manager.get_profiles()
+        roots = (self.settings["minecraft_directory"], *(p.minecraft_directory for p in profiles))
+        result = discover_paths(extra_directories=roots)
+        runnable = {}
+        unavailable = []
         service = InstalledMinecraftService()
         for version in result.installed_versions:
             directory = result.game_directory_for(version)
-            candidate = Profile(name=version, minecraft_version=version,
-                                minecraft_directory=directory, launch_mode="installed",
-                                ram="512M", offline_username=default_username())
+            saved = next((p for p in profiles if p.launch_mode == "installed"
+                          and p.minecraft_version == version and p.minecraft_directory == directory), None)
+            candidate = saved or Profile(name=version, minecraft_version=version,
+                                         minecraft_directory=directory, launch_mode="installed",
+                                         ram="512M", offline_username=default_username())
+            if not candidate.instance_directory:
+                candidate = replace(candidate, instance_directory=result.instance_for(directory, version))
             try:
-                service.build_command(candidate)
+                _, mods = service.prepare(candidate)
             except Exception as exc:
                 log.info("Installed version %s is unavailable: %s", version, exc)
-                self._unavailable_versions.append(f"{version}: {exc}")
+                unavailable.append(f"{version}: {exc}")
                 continue
-            self.version_picker.addItem(version)
-        self.switch_version_button.setEnabled(self.version_picker.count() > 0)
+            runnable[version] = mods
+        return result, runnable, unavailable
+
+    def _show_version_details(self):
+        mods = self.version_picker.currentData()
+        action = "Sleep" if self.settings["switch_action"] == "sleep" else "Shut down"
+        text = f"{action} the previous game before switching"
+        tooltip = ""
+        if mods is not None:
+            text = f"{mods.summary} · {text}"
+            tooltip = "\n".join([str(mods.folder), *(p.name for p in mods.selected),
+                                 *(f"Skipped: {p.name}" for p in mods.skipped)])
+        self.version_details.setText(text)
+        self.version_details.setToolTip(tooltip)
 
     def switch_selected_version(self):
         version = self.version_picker.currentText()
         if not version:
             return
         try:
+            directory = self.discovery.game_directory_for(version)
             profile = next((item for item in self.manager.get_profiles()
-                            if item.launch_mode == "installed" and item.minecraft_version == version), None)
+                            if item.launch_mode == "installed" and item.minecraft_version == version
+                            and item.minecraft_directory == directory), None)
             if profile is None:
                 username = next((item.offline_username for item in self.manager.get_profiles()
                                  if item.launch_mode == "installed" and item.offline_username), default_username())
                 profile = self.manager.create_profile(Profile(
                     name=version, minecraft_version=version,
-                    minecraft_directory=self.discovery.game_directory_for(version),
+                    minecraft_directory=directory,
+                    instance_directory=self.discovery.instance_for(directory, version),
                     launch_mode="installed", ram="512M", offline_username=username))
                 self.refresh_profiles()
             self.launch_profile(profile.id)
@@ -282,10 +332,15 @@ class MainWindow(QMainWindow):
         current = {p.pid for p in processes if p.managed}
         if previous - current:
             self.statusBar().showMessage("A managed Minecraft process exited.", 6000)
+        if self._foreground_pid in previous - current and self._startup_watch_pid is None:
+            self._foreground_pid = None
+            self.launch_status.clear()
         self._last_processes = processes
         self._clear(self.process_layout)
         if not processes:
             self.process_layout.addWidget(QLabel("No matching Minecraft processes found."))
+        if any(item.managed and item.status == "Suspended" for item in processes):
+            self.process_layout.addWidget(QLabel("Games paused by MineSwitch will resume when you close it."))
         for info in processes:
             card = ProcessCard(info)
             card.stop_requested.connect(self.stop_process)
@@ -348,27 +403,27 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 self.error(exc)
 
-    def launch_profile(self, profile_id):
-        if self._busy:
-            QTimer.singleShot(100, lambda: self.launch_profile(profile_id))
+    def launch_profile(self, profile_id, *, resume_pid=None):
+        if self._closing:
             return
+        if self._busy:
+            if self._pending_launch is None:
+                QTimer.singleShot(100, self._launch_pending)
+            self._pending_launch = profile_id, resume_pid
+            return
+        self._pending_launch = None
         profile = self.manager.get_profile(profile_id)
         if profile is None:
             self.error(ValueError("Profile no longer exists"))
             return
-        launcher = (InstalledMinecraftService() if profile.launch_mode == "installed" else
-                    TLauncherService() if profile.launch_mode == "tlauncher" else DirectMinecraftService())
+        if profile.launch_mode == "installed" or resume_pid is not None:
+            self._switch_game(profile, resume_pid)
+            return
+        launcher = TLauncherService() if profile.launch_mode == "tlauncher" else DirectMinecraftService()
         try:
             launcher.build_command(profile)
         except Exception as exc:
             self.error(exc)
-            return
-        if profile.launch_mode == "installed":
-            self._startup_watch_pid = None
-            self.statusBar().showMessage(f"Switching to {profile.minecraft_version}…")
-            self._run(lambda: self.process_manager.switch_to_profile(
-                profile, self.manager.get_profiles(), lambda: launcher.launch(profile)),
-                lambda result: self._installed_ready(profile, result))
             return
         if profile.launch_mode == "tlauncher":
             QMessageBox.information(self, "TLauncher version selection",
@@ -377,26 +432,75 @@ class MainWindow(QMainWindow):
         self._run(lambda: self.process_manager.detect_minecraft_processes(self.manager.get_profiles()),
                   lambda processes: self._resolve_launch(profile, launcher, processes))
 
-    def _installed_ready(self, profile, result):
+    def _launch_pending(self):
+        if self._pending_launch is not None:
+            profile_id, pid = self._pending_launch
+            self._pending_launch = None
+            self.launch_profile(profile_id, resume_pid=pid)
+
+    def _switch_game(self, profile, resume_pid):
+        action = self.settings["switch_action"]
+        self.launch_status.setText(f"Switching to {profile.minecraft_version}…")
+        launcher = InstalledMinecraftService()
+
+        def switch():
+            return self.process_manager.switch_to_profile(
+                profile, self.manager.get_profiles(), lambda: launcher.launch(profile),
+                switch_action=action, resume_pid=resume_pid, preflight=lambda: launcher.build_command(profile))
+
+        def failed(exc):
+            self.launch_status.setText(f"Could not switch to {profile.minecraft_version}.")
+            self.refresh_processes()
+            self.error(exc)
+
+        self._run(switch, lambda result: self._installed_ready(profile, result, launcher.log_offset), failed)
+
+    def _installed_ready(self, profile, result, log_offset=0):
         pid, action, previous = result
+        self._foreground_pid = pid
         self.statusBar().showMessage(f"{profile.minecraft_version} {action} (PID {pid})", 8000)
         self._focus_installed(pid, attempts=10 if action == "started" else 2)
         if action == "started":
             self._startup_watch_pid = pid
-            QTimer.singleShot(5000, lambda: self._watch_installed_startup(profile, pid, previous, 6))
+            self._startup_started = time.monotonic()
+            self._startup_log_offset = log_offset
+            self.launch_status.setText(f"Loading {profile.minecraft_version}…")
+            QTimer.singleShot(1000, lambda: self._watch_installed_startup(profile, pid, previous, 180))
+        elif self._startup_watch_pid != pid:
+            self._startup_watch_pid = None
+            self.launch_status.setText(f"{profile.minecraft_version} {action}.")
         self.refresh_processes()
+
+    def _rendering_started(self, profile):
+        # Only consult the current launch's output. The log is appended across restarts.
+        try:
+            with (LOG_DIR / f"game-{profile.id}.log").open("rb") as handle:
+                end = handle.seek(0, os.SEEK_END)
+                handle.seek(max(self._startup_log_offset, end - 65536))
+                output = handle.read(65536)
+        except OSError:
+            return False
+        return b"Sound engine started" in output or b"textures/atlas/" in output
 
     def _watch_installed_startup(self, profile, pid, previous, checks):
         if self._closing or self._startup_watch_pid != pid:
             return
+        if self._busy:
+            QTimer.singleShot(250, lambda: self._watch_installed_startup(profile, pid, previous, checks))
+            return
         if self.process_manager.is_managed_process(pid):
-            if checks > 0:
-                QTimer.singleShot(5000, lambda: self._watch_installed_startup(
+            elapsed = int(time.monotonic() - self._startup_started)
+            if checks > 0 and not self._rendering_started(profile):
+                self.launch_status.setText(f"Loading {profile.minecraft_version}… {elapsed}s")
+                QTimer.singleShot(1000, lambda: self._watch_installed_startup(
                     profile, pid, previous, checks - 1))
             else:
                 self._startup_watch_pid = None
+                self.launch_status.setText(f"{profile.minecraft_version} is running (PID {pid}).")
+                self.refresh_processes()
             return
         self._startup_watch_pid = None
+        self.launch_status.setText(f"{profile.minecraft_version} exited during startup.")
 
         def restored(_):
             self.refresh_processes()
@@ -407,7 +511,9 @@ class MainWindow(QMainWindow):
                            if self.process_manager.is_managed_process(old_pid)], restored)
 
     def _focus_installed(self, pid, attempts):
-        if os.name != "nt" or focus_process_window(pid) or attempts <= 0:
+        if (self._closing or pid != self._foreground_pid or os.name != "nt"
+                or not self.process_manager.is_managed_process(pid)
+                or focus_process_window(pid) or attempts <= 0):
             return
         QTimer.singleShot(1000, lambda: self._focus_installed(pid, attempts - 1))
 
@@ -535,6 +641,9 @@ class MainWindow(QMainWindow):
                                           QMessageBox.StandardButton.Cancel)
             if answer != QMessageBox.StandardButton.Yes:
                 return
+        if self._startup_watch_pid == pid:
+            self._startup_watch_pid = None
+            self.launch_status.clear()
         self._run(lambda: self.process_manager.stop_process(pid), lambda ok: self._after_user_stop(pid, ok))
 
     def _after_user_stop(self, pid, ok):
@@ -558,10 +667,15 @@ class MainWindow(QMainWindow):
 
     def suspend_process(self, pid):
         if self._confirm_suspend():
+            if self._startup_watch_pid == pid:
+                self._startup_watch_pid = None
+                self.launch_status.clear()
             self._run(lambda: self.process_manager.suspend_process(pid), lambda _: self.refresh_processes())
 
     def resume_process(self, pid):
-        self._run(lambda: self.process_manager.resume_process(pid), lambda _: self.refresh_processes())
+        info = next((p for p in self._last_processes if p.pid == pid and p.managed), None)
+        if info:
+            self.launch_profile(info.profile_id, resume_pid=pid)
 
     def open_settings(self, welcome=False):
         dialog = SettingsDialog(self.settings, welcome, self, discovery=self.discovery)
@@ -570,6 +684,7 @@ class MainWindow(QMainWindow):
                 self.settings_manager.save(dialog.values())
                 self.settings = self.settings_manager.load()
                 self.timer.setInterval(self.settings["refresh_interval"] * 1000)
+                self._show_version_details()
             except Exception as exc:
                 self.error(exc)
 
@@ -583,4 +698,21 @@ class MainWindow(QMainWindow):
         self.initial_scan.stop()
         self.pool.clear()
         self.pool.waitForDone()
+        # A switch in the worker may have paused a game since the last GUI refresh.
+        failed = self.process_manager.resume_suspended_on_exit()
+        if failed:
+            answer = QMessageBox.warning(
+                self, "Games may still be paused",
+                f"MineSwitch could not resume these processes: {', '.join(map(str, failed))}.\n"
+                "Closing will give up control of these games. Close anyway?",
+                QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Close,
+                QMessageBox.StandardButton.Cancel)
+            if answer != QMessageBox.StandardButton.Close:
+                event.ignore()
+                self._closing = False
+                self._busy = False
+                self._task = None
+                self.timer.start()
+                self.refresh_processes()
+                return
         super().closeEvent(event)

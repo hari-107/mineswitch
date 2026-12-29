@@ -1,4 +1,4 @@
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 
@@ -8,7 +8,7 @@ class ProfileCard(QFrame):
     duplicate_requested = Signal(str)
     delete_requested = Signal(str)
 
-    def __init__(self, profile, status="Ready", command="", parent=None):
+    def __init__(self, profile, status="Ready", command="", parent=None, *, setup_error=""):
         super().__init__(parent)
         self.setObjectName("card")
         self.setMinimumWidth(275)
@@ -19,9 +19,15 @@ class ProfileCard(QFrame):
         layout.addWidget(title)
         layout.addWidget(QLabel(f"Minecraft {profile.minecraft_version}  ·  {profile.profile_type}"))
         layout.addWidget(QLabel(f"● {status}"))
+        if setup_error and status == "Needs setup":
+            reason = QLabel(setup_error)
+            reason.setTextFormat(Qt.TextFormat.PlainText)
+            reason.setWordWrap(True)
+            layout.addWidget(reason)
         if command:
-            layout.addWidget(QLabel("Command from this PC:"))
+            layout.addWidget(QLabel("Launch settings" if profile.launch_mode == "installed" else "Command from this PC"))
             self.command_preview = QLineEdit(command)
+            self.command_preview.setCursorPosition(0)
             self.command_preview.setReadOnly(True)
             self.command_preview.setToolTip(command)
             layout.addWidget(self.command_preview)
